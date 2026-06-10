@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Swiggy Scale - "Swiggy is Down" Assignment
 
 One-line: Failure-cascade analysis, architecture redesign, AWS cost estimate, and incident runbook for a Swiggy-like monolith under a World Cup promo spike.
@@ -29,3 +30,6 @@ Node.js, PostgreSQL (RDS), Redis (ElastiCache), AWS (EC2, ALB, CloudFront, SQS),
 3. Submit PR link and video link to the assignment form.
 
 
+=======
+# swiggy-scale
+>>>>>>> origin/main
