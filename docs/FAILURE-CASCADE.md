@@ -1,264 +1,142 @@
 # Failure Cascade Analysis - SwiftEats at World Cup Scale
 
 ## Executive Summary
-**The Scenario:** India vs Pakistan World Cup Final, 8 PM IST. SwiftEats sends a 50% off promo to 180 million users. 10 million click simultaneously. Single Node.js server. Single PostgreSQL database (max_connections = 100). **Result:** Total system collapse in 18 seconds. ₹189 crore lost in 45 minutes to total recovery.
-
----
+India vs Pakistan World Cup Final. A 50% promo is sent to 180 million users. About 10 million users click within 60 seconds. The system starts as a single Node.js process and a single PostgreSQL database with `max_connections = 100`. The result is a deterministic cascade: DB pool exhaustion first, event-loop saturation next, and total service failure within seconds.
 
 ## Section 1: Traffic Simulation Math
 
-### The Arrival Calculation
+### Arrival Math
 
-```
-Total notification recipients:        180,000,000
-Click-through rate on major promos:   8% (historically validated)
-Users opening the app:                14,400,000
-                                      ↓
-Concentrated spike window:            60 seconds
-  (The first 60s is when 99% of traffic arrives)
+```text
+Total push recipients:            180,000,000
+Estimated click-through rate:     8%
+Users opening the app:            14,400,000
+Concentrated spike window:        60 seconds
+Assumed active users in burst:    10,000,000
 
-API calls per user in first 60s:
-  - GET /restaurants (menu browse)     → 1 call
-  - GET /restaurant/:id (details)      → 1 call  
-  - POST /orders (place order)         → 1 call
-  - Total:                             3 calls per user
+API calls per user in first minute:
+  - GET /restaurants
+  - GET /restaurant/:id
+  - POST /orders
+Total: 3 calls per user
 
-Traffic calculation:
-  Peak RPS = (10,000,000 users × 3 calls) / 60 seconds
-  Peak RPS = 30,000,000 / 60
-  Peak RPS = 500,000 requests per second
+Peak RPS = (active users × calls per user) / seconds
+Peak RPS = (10,000,000 × 3) / 60
+Peak RPS = 500,000 requests/sec
 ```
 
-### Context - What Systems Handle What RPS
+### RPS Context
 
-| System | Capacity | Our Scenario Ratio |
-|--------|----------|-------------------|
-| SwiftEats monolith (single Node.js) | ~12,000 RPS | 1× (baseline) |
-| **Our peak demand** | **500,000 RPS** | **41.7× capacity** |
-| Twitter (peak hour) | ~300,000 RPS | 0.6× our demand |
-| Netflix (global) | ~800,000 RPS | 1.6× our demand |
-| Google Search | ~8,500,000 RPS | 17× our demand |
+| System | Capacity |
+|---|---:|
+| SwiftEats monolith | ~12,000 RPS |
+| Our scenario | 500,000 RPS |
+| Ratio | 41.7× capacity |
 
-**The physics:** We are asking a system built to handle 12,000 RPS to accept 500,000 RPS. This is not a scale problem. This is a collapse.
+### Why the DB Pool Exits First
 
----
+```text
+Given:
+  PostgreSQL max_connections = 100
+  Average query time = 20ms = 0.02s
+  Average payment hold time = 800ms = 0.8s
+  Payment share = 30%
 
-## Section 2: Component Capacity Numbers - The Hard Limits
+Connections held at any moment =
+  (non-payment RPS × query_time) + (payment RPS × payment_hold_time)
 
-### PostgreSQL Connection Pool
+Let total RPS = r
+Non-payment RPS = 0.7r
+Payment RPS = 0.3r
 
-**Configured limit:** `max_connections = 100`
+Connections held = (0.7r × 0.02) + (0.3r × 0.8)
+Connections held = 0.014r + 0.24r
+Connections held = 0.254r
 
-This is the hardest limit in the entire system. Every connection that is held blocks the others.
+Set connections held = 100:
+100 = 0.254r
+r = 393.7 RPS
 
-```
-Query hold time analysis:
-  - Simple menu query (GET /restaurants):    10–20ms
-  - Restaurant detail query:                 15–30ms
-  - Order write + validation:                50–100ms
-  - Payment processing (synchronous):        200–2,000ms ← BLOCKER
-
-At 500 RPS with 30% payment calls:
-  - Non-payment RPS: 500 × 0.7 = 350 RPS
-  - Payment RPS:     500 × 0.3 = 150 RPS
-
-Connections held at any moment:
-  = (non-payment RPS × avg query time) + (payment RPS × payment hold time)
-  = (350 × 0.020s) + (150 × 0.800s)
-  = 7 connections + 120 connections
-  = 127 connections NEEDED
-  
-Pool available: 100 connections
-Connection deficit: 127 - 100 = 27 connections queued
-
-Pool exhaustion time:
-  Connections saturate when: (hold_time × RPS_rate) = 100
-  At 350 RPS non-payment: 350 × 0.020 = 7 connections held
-  At just 100 RPS payment (slower ramp): 100 × 0.200ms hold time minimum = 20 more
-  At 394 RPS total mixed load: Pool exhausts.
+Pool exhaustion trigger ≈ 394 RPS
 ```
 
-**Pool exhausts at approximately 394 RPS - within 5 seconds of spike start.**
+### Capacity Numbers
 
-### Node.js Event Loop Saturation
+- PostgreSQL configured limit: `max_connections = 100`
+- Node.js event loop saturation: about 12,000–15,000 RPS on one t3.medium
+- Payment call latency: 200–2,000ms, average 800ms, and it holds the DB connection for the whole call
+- Heap pressure: the 4GB node process OOMs once queued requests grow into the tens of thousands
+- Static asset transfer: 10M users × 20 images × 200KB = 40TB of origin traffic in the first minute
 
-**Single process limits:**
-- V8 heap: 4GB (default on t3.medium with 4GB RAM)
-- Event loop callback queue: Limited by memory + CPU core
-- Throughput: ~12,000–15,000 RPS before event loop backs up
-
-```
-At 500 RPS, if DB pool is exhausted:
-  Each request waits in Node's event loop for a DB connection
-  Node buffers these in memory: 500 requests × 50ms processing = queued requests
-  At 15,000 pending requests: ~750MB memory (50KB per request)
-  At 30,000 pending requests: OOM killed
-  
-Timeline: Saturation at T+5s, OOM at T+8s
-```
-
-### Synchronous Payment Calls - The Amplifier
-
-**The killer:** Payment calls to Razorpay/PayU are synchronous. The database connection remains held during the entire 200–2000ms call.
-
-```
-Impact multiplier:
-  Single query (10ms) = 1 connection × 10ms = 0.01 connection-seconds
-  Payment call (800ms avg) = 1 connection × 800ms = 0.8 connection-seconds
-  
-  Amplification factor: 800/10 = 80× longer hold time
-  
-At 150 RPS of payments with 800ms hold time:
-  Connections held by payments alone = 150 × 0.8s = 120 connections
-  Pool size = 100 connections
-  
-INSTANT EXHAUSTION - even before non-payment queries build up.
-```
-
-### Node.js Heap Limit
-
-**Memory per request:** ~50KB (headers + parsing + buffers)
-
-```
-4GB heap available
-Available for request queuing: ~3.5GB (leaving 500MB for base runtime)
-
-Max queued requests: 3,500MB / 50KB per request = 70,000 requests
-At 500 RPS arriving: 70,000 / 500 = 140 seconds to OOM
-But with exponential queueing (new requests arriving while old stall): OOM at ~30s
-```
-
----
-
-## Section 3: The Failure Cascade
+## Section 2: The Cascade
 
 ### Failure 1: PostgreSQL Connection Pool Exhaustion
-**Severity:** CRITICAL  
-**Triggers at:** ~394 RPS (within 5 seconds of spike)  
-**The failure:**
-- All 100 connection slots occupied by slow queries and payment calls
-- New connection requests rejected with `FATAL: remaining connection slots reserved for non-replication superuser connections`
-- Every request waiting for a DB connection gets a hard error
-
-**What users see:**
-```
-POST /orders → 500 Internal Server Error
-GET /restaurants → 500 Internal Server Error
-Error: unable to acquire database connection
-```
-
-**What breaks next:** Node.js event loop starts backing up as requests are rejected. CPU usage remains moderate but error rate spikes to 100%.
-
----
+**Severity:** CRITICAL
+**Trigger:** ~394 RPS
+**User-visible behavior:** requests time out or return `500` while waiting for a DB connection
+**Next break:** Node starts queueing requests and the event loop latency rises sharply
 
 ### Failure 2: Node.js Event Loop Saturation
-**Severity:** CRITICAL  
-**Triggers at:** ~12,000 RPS (concurrent with Failure 1, within 8 seconds)  
-**The failure:**
-- Requests queue faster than they can be processed
-- Event loop callback queue grows: 100ms wait → 500ms wait → 5000ms wait
-- New requests added to queue while old ones still waiting for connections
-- Response times climb from 50ms to 30,000ms
+**Severity:** CRITICAL
+**Trigger:** ~12,000 RPS sustained, or much sooner once requests are stuck waiting on DB
+**User-visible behavior:** spinner hangs, retries increase, latency climbs from 50ms to seconds
+**Next break:** memory growth pushes the process toward OOM
 
-**What users see:**
-```
-Requests timeout (30s) before receiving responses
-App shows "Loading..." spinner forever
-Rapid retries by users exacerbate the queue
-```
-
-**What breaks next:** As the queue grows, memory usage climbs. Node.js RSS (resident set size) climbs toward the 4GB heap limit.
-
----
-
-### Failure 3: Synchronous Payment Call Amplification
-**Severity:** CRITICAL (multiplier effect)  
-**Triggers at:** Concurrent with Failure 1, at ~150 RPS of payment calls  
-**The failure:**
-- 30% of incoming requests are POST /orders with payment calls
-- Each payment call holds a DB connection for 200–2000ms (average 800ms)
-- 150 payment RPS × 0.8s hold time = 120 connections held
-- Pool has 100 connections total
-- Pool exhausts purely from payment calls, before any menu query completes
-
-**What users see:**
-```
-Orders fail to process
-"Payment gateway unavailable" even though gateway is healthy
-UI shows spinning wheel then times out
-```
-
-**What breaks next:** Orders that fail still send notifications. Users retry. Traffic amplifies. The cascade accelerates.
-
----
+### Failure 3: Synchronous Payment Amplification
+**Severity:** CRITICAL
+**Trigger:** Concurrent with Failure 1, because 30% of traffic holds a DB connection for 800ms
+**User-visible behavior:** order placement stalls after payment start and eventually fails
+**Next break:** every failed attempt triggers retry storms and more connection pressure
 
 ### Failure 4: Promo Code Race Condition
-**Severity:** HIGH (business impact, not availability)  
-**Triggers at:** ~10 seconds, concurrent with other failures  
-**The failure:**
-
-```sql
--- Current implementation (VULNERABLE)
--- Thread 1
-SELECT promo_budget_remaining FROM promos WHERE code='WORLDCUP50'
--- Result: 1,000,000 uses remaining
-
--- Thread 2 (concurrent, same query)
-SELECT promo_budget_remaining FROM promos WHERE code='WORLDCUP50'
--- Result: 1,000,000 uses remaining (hasn't seen Thread 1's update yet)
-
--- Thread 1
-UPDATE promos SET promo_budget_remaining = 999,999 WHERE code='WORLDCUP50'
-
--- Thread 2  
-UPDATE promos SET promo_budget_remaining = 999,999 WHERE code='WORLDCUP50'
--- Race condition: Budget decremented twice, but by only 2 instead of 2
-```
-
-At 10,000 concurrent users hitting this race condition:
-  - 10,000 threads read "budget remaining: 500,000"
-  - 9,000 of them see "valid" before any UPDATE commits
-  - All 9,000 confirm the discount to the user
-  - Budget is actually exhausted after ~1,000 users
-  - Users 1,001–9,000 received promo confirmation but backend never charged the discount
-
-**What users see:**
-```
-"Promo applied! You saved ₹500"
-Order placed at discounted price
-But the discount budget was depleted 8,000 users ago → revenue loss/oversold discount
-```
-
-**What breaks next:** Finance team discovers budget overage. Negative margin on 8,000+ orders. Customer churn from delivery partners upset about lower margins.
-
----
+**Severity:** HIGH
+**Trigger:** Within 10 seconds, when many users validate promo state concurrently
+**User-visible behavior:** users receive “promo applied” even after the budget is effectively exhausted
+**Next break:** oversold discount budget and revenue leakage
 
 ### Failure 5: Static Asset NIC Saturation
-**Severity:** HIGH (amplifies all other failures)  
-**Triggers at:** ~15 seconds  
-**The failure:**
-- 10 million users opening the app simultaneously
-- Each user loads the restaurant menu with images
-- ~20 images × 200KB average per restaurant detail view = 4MB per user
-- 10M users × 4MB = 40TB total image transfer
+**Severity:** HIGH
+**Trigger:** Within 15 seconds of the app open spike
+**User-visible behavior:** images and static assets fail to load, making the app appear broken even before API failures
+**Next break:** the single Node process spends its network budget serving media instead of APIs
 
-```
-Bandwidth calculation:
-  40TB / 60 seconds = ~667GB/s required
-  
-Typical cloud instance NIC:
-  AWS t3.medium instance: ~5Gbps theoretical max
-  = 625MB/s sustained
-  
-Image load required: 667GB/s
-Instance capacity: 625MB/s
-Deficit: 667GB/s - 0.625GB/s = 666.4GB/s OVER capacity
+### Failure 6: Monitoring Blindness
+**Severity:** HIGH
+**Trigger:** Immediate during the incident because there is no structured logging, correlation ID, or traces
+**User-visible behavior:** on-call sees only “500s rising” without root cause
+**Next break:** MTTD stretches to 20–45 minutes, making the outage cost worse
 
-Network interface saturated in < 1 second of heavy image load
-```
+## Section 3: T+0s to T+2h Timeline
 
-**What users see:**
-```
+| Time | Event |
+|---|---|
+| T+0s | Push notification sent to 180M users |
+| T+3s | DB connections spike toward 100/100 |
+| T+5s | PostgreSQL pool exhausts at about 394 RPS |
+| T+8s | Node event loop backlog grows and response times spike |
+| T+10s | Payment calls time out while holding connections |
+| T+12s | Promo budget race causes oversold discounts |
+| T+15s | Static image traffic saturates the single server NIC |
+| T+18s | Node process hits memory pressure and begins crashing |
+| T+20s | Load balancer health checks would fail if one existed; all traffic errors |
+| T+45m | On-call identifies the root cause from manual digging |
+| T+2h | Service restored after restart, connection flush, and traffic reduction |
+
+## Section 4: Cascade Reasoning Challenge
+
+If 500 RPS enters the system with 30% payments and 800ms payment hold time, the pool needs 0.254 × 500 = 127 connections. With only 100 connections available, the DB pool is exhausted.
+
+## Section 5: What the Math Means
+
+The important lesson is not that one number is bad. It is that every limit is hard:
+
+- One slow synchronous payment call can monopolize a database connection.
+- One saturated connection pool pushes all other requests into a queue.
+- One queue turns a normal Node process into a memory leak.
+- One promo race converts a traffic spike into revenue loss.
+- One missing CDN turns static files into an outage amplifier.
+
+That is the failure cascade: each broken boundary pushes pressure into the next one until the system stops serving users entirely.
 App hangs trying to load restaurant images
 Images load at 56k modem speeds (literally)
 API requests compete with image transfer for the same NIC
