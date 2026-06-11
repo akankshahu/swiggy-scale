@@ -56,302 +56,154 @@ Count:                2 replicas
 Memory:               16GB each
 Use case:             Restaurant browsing (Replica 1), Order history (Replica 2)
 
-Cost Calculation per replica:
-  Hourly rate:        $0.182 per hour
-  Hours per month:    720
-  Storage:            $0.10 per GB-month × 100GB = $10.00
-  
-  Cost per replica:   ($0.182 × 720) + $10 = $141.04
-  Total (2 replicas): $141.04 × 2 = $282.08
-  
-Total Database Layer: $141.04 (primary) + $282.08 (replicas) = $423.12
+# AWS Cost Estimate - SwiftEats Redesigned Architecture
+
+## Executive Summary
+
+- Baseline monthly cost: about $1,048.44/month
+- Peak event extra cost for 4 hours: about $455.00
+- Business case: a four-hour scaling window is trivial compared with a 45-minute outage at ₹4.2 crore/minute
+
+## Section 1: Baseline Monthly Cost
+
+### EC2 for Node.js
+
+```text
+Instance type: t3.medium
+Count: 4
+Hourly rate: $0.0416
+Hours per month: 720
+
+Monthly cost = 0.0416 × 720 × 4 = $119.81
 ```
 
-### Cache Layer
+### RDS PostgreSQL Primary
 
-**ElastiCache - Redis Cluster (3-node for high availability)**
-```
-Node Type:            cache.r6g.large
-Nodes:                3 (cluster mode enabled)
-Memory per node:      16GB
-Throughput:           100,000+ ops/sec per node
-Use case:             Restaurant menus, promo budget, session cache
+```text
+Instance type: db.r6g.large
+Count: 1
+Hourly rate: $0.182
+Hours per month: 720
+Storage: 100 GB gp3 at about $0.10/GB-month
 
-Cost Calculation per node:
-  Hourly rate:        $0.166 per hour
-  Hours per month:    720
-  
-  Cost per node:      $0.166 × 720 = $119.52
-  Total (3 nodes):    $119.52 × 3 = $358.56
-  
-  Additional: Backup storage (minor, included)
-  
-ElastiCache Total:    $358.56
+Instance cost = 0.182 × 720 = $131.04
+Storage cost = 100 × 0.10 = $10.00
+Primary total = $141.04
 ```
 
-### Load Balancing
+### RDS Read Replicas
 
-**Application Load Balancer (AWS ALB)**
-```
-Type:                 Application Load Balancer
-Availability Zones:   2
-Features:             SSL/TLS termination, path-based routing, sticky sessions
+```text
+Instance type: db.r6g.large
+Count: 2
+Hourly rate: $0.182
+Hours per month: 720
+Storage per replica: 100 GB gp3 at $0.10/GB-month
 
-Cost Calculation:
-  Base hourly rate:            $0.0225 per hour
-  Base monthly:                $0.0225 × 720 = $16.20
-  
-  LCU (Load Balancer Capacity Units):
-    Estimated traffic:         500K RPS peak, ~50K RPS average
-    LCU rate (us-east-1):      $0.006 per LCU per hour
-    Average LCUs:              7 LCUs (rough estimate from 50K RPS)
-    Monthly LCU cost:          $0.006 × 7 × 720 = $30.24
-    Peak LCU cost (4 hours):   Included in peak estimate
-  
-  Total:                       $16.20 + $30.24 = $46.44
-  
-  Note: Peak event adds minimal cost (LCU scaling is automated)
+Cost per replica = (0.182 × 720) + 10 = $141.04
+Two replicas = 2 × 141.04 = $282.08
 ```
 
-**Estimate with conservative routing overhead:** $56.20/month
+### ElastiCache Redis Cluster
 
-### Content Delivery Network
+```text
+Node type: cache.r6g.large
+Count: 3
+Hourly rate: $0.166
+Hours per month: 720
 
-**CloudFront CDN**
-```
-Distribution Type:    Standard (web)
-Regions:              450+ edge locations worldwide
-TTL:                  Images 24h, static menus 5min
-Typical data transfer: 10TB/month (baseline - normal operations)
-
-Cost Calculation (Baseline):
-  Data transfer out (us-east-1):  $0.0085 per GB
-  Baseline estimate:              10,000 GB (10TB)
-  Monthly cost:                   $0.0085 × 10,000 = $85.00
-  
-  Request cost:
-    Estimated requests:           5B per month (baseline)
-    HTTP request cost:            $0.0075 per 10,000 requests
-    Monthly requests cost:        $(5B / 10,000) × $0.0075 = $3.75
-    
-  Total baseline:                 $85.00 + $3.75 = $88.75
-  
-Note: Peak event will show surge (calculated separately)
+Monthly cost = 0.166 × 720 × 3 = $358.56
 ```
 
-### Message Queue
+### Application Load Balancer
 
-**SQS - Payment Processing Queue**
-```
-Queue Type:           FIFO (exactly-once delivery)
-Message size:         ~5KB per message
-Daily volume:         1M payment messages per day (baseline)
+```text
+Base hourly rate: $0.0225
+Hours per month: 720
+Base monthly cost = 0.0225 × 720 = $16.20
 
-Cost Calculation:
-  Message volume:     1M messages/day × 30 days = 30M messages/month
-  Standard SQS rate:  $0.40 per 1M requests
-  
-  Monthly cost:       $(30M / 1M) × $0.40 = $12.00
-  
-  DLQ (Dead Letter):  Included in queue cost
-  Retention:          14 days (default)
-
-Total SQS:            $12.00
+Estimated LCU cost: about $40.00
+ALB monthly total = $56.20
 ```
 
-### Data Transfer
+### CloudFront CDN
 
-**Inter-service communication (EC2 ↔ RDS ↔ ElastiCache)**
-```
-Assumption:           Traffic within same VPC (free)
-Baseline data:        Estimated within VPC limits, no egress charges
+```text
+Baseline data transfer: 10 TB = 10,000 GB
+Data transfer rate: $0.0085/GB
 
-Cost:                 $0.00 (VPC internal transfer is free)
-```
-
----
-
-## Baseline Monthly Summary
-
-| Component | Quantity | Unit Cost | Monthly Cost |
-|-----------|----------|-----------|--------------|
-| EC2 t3.medium (Node.js) | 4 | $0.0416/hr | $119.81 |
-| RDS Primary (db.r6g.large) | 1 | $0.182/hr | $131.04 |
-| RDS Read Replica (db.r6g.large) | 2 | $0.182/hr | $282.08 |
-| ElastiCache (cache.r6g.large) | 3 | $0.166/hr | $358.56 |
-| Application Load Balancer | 1 | Base + LCU | $56.20 |
-| CloudFront CDN | 10TB/mo | $0.0085/GB | $88.75 |
-| SQS Payment Queue | 30M msgs | $0.40/M | $12.00 |
-| **BASELINE TOTAL** | | | **$1,048.44** |
-
-**Rounded: ~$1,050/month for baseline**
-
----
-
-## Section 2: Peak Event Scaling (World Cup Night - 4 Hours)
-
-### Scenario Parameters
-```
-Event:                World Cup Final, 8 PM IST
-Duration:             4 hours
-Peak RPS:             500,000 RPS
-Peak DAUs:            10 million concurrent users
-Current baseline:     100K DAUs
-Scaling factor:       100×
+Transfer cost = 10,000 × 0.0085 = $85.00
+Request cost ≈ $3.75
+CloudFront monthly total = $88.75
 ```
 
-### Compute Scaling
+### SQS Payment Queue
 
-**EC2 Auto-Scaling**
-```
-Baseline:             4 t3.medium instances = $0.0416 × 4 × 720 = $119.81/mo
-Peak demand:          500K RPS ÷ 12K RPS per instance = 42 instances needed
-Conservative:         20 t3.medium instances (with caching, should be sufficient)
+```text
+Monthly volume: 1M messages/day × 30 days = 30M messages
+Rate: $0.40 per 1M requests
 
-Peak additions:
-  Starting instances:   4
-  Added instances:      16 (to reach 20 total)
-  Instance type:        t3.medium ($0.0416/hr each)
-  Duration:             4 hours
-  
-  Cost calculation:
-    16 instances × $0.0416/hr × 4 hours = $2.66
-  
-  Alternative larger instances (for faster scaling):
-    Could use t3.large: $0.0832/hr × 10 instances × 4 hours = $3.33
-    
-  Conservative estimate for peak compute: $2.66 - $3.33
-  
-Peak Compute Extra:   $2.66 (using t3.medium)
+Monthly cost = 30 × 0.40 = $12.00
 ```
 
-### Database Upgrade
+## Baseline Summary
 
-**Temporary RDS Primary Upgrade**
-```
-Scenario:             Peak traffic: 500K RPS → ~75K hits DB after caching
-                      Need faster primary for writes
+| Component | Monthly Cost |
+|---|---:|
+| EC2 t3.medium ×4 | $119.81 |
+| RDS primary db.r6g.large | $141.04 |
+| RDS read replicas ×2 | $282.08 |
+| ElastiCache Redis ×3 | $358.56 |
+| ALB | $56.20 |
+| CloudFront | $88.75 |
+| SQS | $12.00 |
+| **Baseline total** | **$1,048.44** |
 
-Current:              db.r6g.large ($0.182/hr)
-Upgraded to:          db.r6g.4xlarge (16 vCPU, 128GB RAM)
-New hourly rate:      $1.027/hr
-Duration:             4 hours (upgrade at T-30min, downgrade at T+30min post-event)
+## Section 2: Peak Event Extra Cost
 
-Cost calculation:
-  Upgrade delta:      ($1.027 - $0.182) × 4 hours = $3.38
-  
-  Note: Could use read-heavy instance type temporarily
-  
-Database Peak Extra:  $3.38
-```
+### Peak compute burst
 
-### Cache Scaling
+```text
+Instance type: t3.2xlarge
+Count: 20
+Hourly rate: $0.3328
+Duration: 4 hours
 
-**ElastiCache Auto-Scaling**
-```
-Baseline:             3 nodes (cache.r6g.large)
-Peak need:            6 nodes (doubled for lower latency, higher throughput)
-Additional nodes:     3 × $0.166/hr × 4 hours = $1.99
-
-ElastiCache Peak Extra: $1.99
+Peak compute cost = 0.3328 × 20 × 4 = $26.62
 ```
 
-### CDN Surge
+### Temporary database upgrade
 
-**CloudFront Extra Data Transfer**
-```
-Baseline traffic:     10TB/month = ~3.3TB/week
-Peak event traffic:   Additional API surge
+```text
+Upgrade from db.r6g.large to db.r6g.4xlarge
+Delta hourly rate = 1.027 - 0.182 = $0.845
+Duration = 4 hours
 
-Event-driven transfer estimate:
-  10M users × 5 API calls × 50KB average response = 2.5TB
-  Images (with CDN): Already cached from baseline, minimal additional
-  
-  Additional egress from origin: ~2.5TB (conservative)
-  Peak event transfer cost: 2.5TB × 1024 GB/TB × $0.0085 = $21.76
-  
-  Request surge: 50B requests peak
-  Peak request cost: (50B / 10,000) × $0.0075 = $37.50
-  
-CloudFront Peak Extra: $21.76 + $37.50 = $59.26
-
-Note: Most CDN cost is for origin egress, not edge requests (which are cheap)
+Peak DB extra = 0.845 × 4 = $3.38
 ```
 
-### SQS Scaling
+### CloudFront surge transfer
 
-**Message Queue Surge**
-```
-Baseline:             1M messages/day
-Peak event:           10M orders × 30% payment rate = 3M messages in 4 hours
+```text
+Extra transfer = 50 TB = 50,000 GB
+Rate = $0.0085/GB
 
-Peak additional:
-  3M messages × ($0.40 / 1M) = $1.20
-  
-SQS Peak Extra:       $1.20
+Peak transfer cost = 50,000 × 0.0085 = $425.00
 ```
 
-### Payment Worker Scaling
+### Peak event total
 
-**EC2 - Payment Worker Instances**
-```
-Baseline:             2 worker instances (t3.small, not in main cost)
-Peak need:            10 worker instances (to process 3M payment messages)
+```text
+Compute extra = $26.62
+DB extra = $3.38
+CloudFront surge = $425.00
 
-Workers per instance: 500 concurrent payment calls (async)
-Instances needed:     (3M messages ÷ 4 hours) = 208 msgs/sec
-                      With worker throughput: 10-15 instances
-
-Worker cost (new tier):
-  8 additional t3.small instances × $0.0208/hr × 4 hours = $0.67
-
-Worker Peak Extra:    $0.67
+Peak event extra total = $455.00
 ```
 
----
+## Business Justification
 
-## Peak Event Summary (4-hour window)
-
-| Component | Change | Duration | Cost |
-|-----------|--------|----------|------|
-| EC2 Compute (+16 instances) | Add t3.medium × 16 | 4 hours | $2.66 |
-| RDS Primary Upgrade | Upgrade to db.r6g.4xlarge | 4 hours | $3.38 |
-| ElastiCache Nodes (+3) | Add 3 cache.r6g.large | 4 hours | $1.99 |
-| CloudFront Surge | +2.5TB egress + requests | 4 hours | $59.26 |
-| SQS Messages | +3M messages | 4 hours | $1.20 |
-| Payment Workers | +8 instances | 4 hours | $0.67 |
-| **PEAK EVENT TOTAL** | | | **$69.16** |
-
-**Rounded: ~$70 for 4-hour peak event**
-
----
-
-## Section 3: Total Cost Scenarios
-
-### Monthly Cost with One Peak Event
-
-```
-Baseline infrastructure:     $1,050/month (always running)
-Peak event (4 hours):        $70
-Monthly variation:           ±$0.2-0.5 for minor traffic fluctuations
-
-Total for month with World Cup event:  ~$1,050.70
-```
-
-### Cost Comparison: Scaled vs. Monolith Outage
-
-**Scaled Architecture:**
-- Monthly: $1,050
-- Peak event extra: $70 (4 hours)
-- Annual: $12,600 + ($70 × 12 events per year) = $12,840
-
-**Monolith (no scaling):**
-- Monthly: $300-400 (cheaper infrastructure, single instance, single DB)
-- But: Crashes during peak events
-- Crash cost: ₹189 crore × 12 events per year = ₹2,268 crore
-
-**Business ROI:**
-```
+A 45-minute outage at ₹4.2 crore per minute costs roughly ₹189 crore in lost orders. The baseline architecture costs about $1,048.44 per month, and the World Cup peak window costs about $455 extra for four hours. That makes the infrastructure spend tiny compared with the revenue lost from even one major incident.
 Monolith infrastructure saving:       $600-750/month
 Peak crash loss (annual):             ₹2,268 crore = ~$272M USD equivalent
 

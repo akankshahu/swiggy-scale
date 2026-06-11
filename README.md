@@ -1,35 +1,27 @@
-<<<<<<< HEAD
-# Swiggy Scale - "Swiggy is Down" Assignment
+# Swiggy is Down - Scale Simulation & Incident Architecture
 
-One-line: Failure-cascade analysis, architecture redesign, AWS cost estimate, and incident runbook for a Swiggy-like monolith under a World Cup promo spike.
+This repository analyzes a Swiggy-like monolith under a World Cup promo spike and redesigns it into a system that can survive the load.
 
 ## Scenario
-India vs Pakistan World Cup Final. 180M push notifications sent, ~10M users open the app concentrated in 60s. Backend: single Node.js process + single PostgreSQL (max_connections=100). Can this survive? If not, what to build?
+India vs Pakistan World Cup Final, 8 PM IST. A 50% promo goes out to 180 million users, about 10 million click within a minute, and the backend starts as a single Node.js server talking to a single PostgreSQL database with `max_connections = 100`.
 
 ## Documents
-- `docs/FAILURE-CASCADE.md` — Full traffic math, component capacity, failure triggers, and incident timeline
-- `docs/ARCHITECTURE.md` — Redesigned multi-tier architecture (CDN, ALB, Redis, PgBouncer, Replicas, SQS)
-- `docs/COST-ESTIMATE.md` — Real AWS instance types, hourly rates, baseline and peak cost calculations
-- `docs/RUNBOOK.md` — 5-step on-call runbook with alarms, triage, response, rollback, and postmortem template
+| File | What it contains |
+|---|---|
+| [docs/FAILURE-CASCADE.md](docs/FAILURE-CASCADE.md) | Traffic math, hard capacity limits, failure triggers, and the incident timeline |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Current monolith, redesigned multi-tier system, and component justification table |
+| [docs/COST-ESTIMATE.md](docs/COST-ESTIMATE.md) | Baseline and peak AWS cost calculations with instance types and formulas |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Alerting, triage, response, rollback, and postmortem runbook for on-call use |
 
-## Key Findings (top 4)
-- PostgreSQL `max_connections = 100` exhausts at ~394 RPS with 30% payments holding 800ms each.
-- A single Node.js instance (~12K RPS) cannot absorb a concentrated 500K RPS spike — the system collapses within 18s.
-- Serving images from the app causes NIC saturation: 10M users × 20 images × 200KB ≈ 40TB in 60s.
-- An integrated solution (CloudFront, Redis, PgBouncer, SQS, read replicas, ALB) handles 500K+ RPS for an incremental cost (~$70) during a 4-hour peak.
+## Key Findings
+- PostgreSQL pool exhaustion lands first at about 394 RPS because synchronous payment calls hold connections for 800ms.
+- The monolith’s single Node.js process tops out around 12,000 RPS, so the spike demand of 500,000 RPS is more than 40× capacity.
+- Serving images from Node creates a NIC bottleneck long before the API logic finishes, so static assets must move to a CDN.
+- Redis plus atomic promo locking removes the race condition that would oversell the discount budget in seconds.
+- Async payments, read replicas, and PgBouncer turn the outage from a hard collapse into a manageable scaling event.
 
 ## Architecture Overview
-Short: Offload static assets to CloudFront, cache reads in Redis, use PgBouncer + read replicas for DB, make payments asynchronous via SQS and workers, and autoscale stateless Node.js behind an ALB.
+The redesigned system pushes static content to CloudFront, routes API traffic through an ALB, caches hot reads in Redis, pools DB connections with PgBouncer, and moves payments into an async SQS workflow. That lets Node stay stateless while PostgreSQL handles only the work it is best at.
 
 ## Tech Stack Context
-Node.js, PostgreSQL (RDS), Redis (ElastiCache), AWS (EC2, ALB, CloudFront, SQS), PgBouncer
-
-## Next Steps (to finish submission)
-1. Create a public GitHub repo named `swiggy-scale`, push this branch (`swiggy-scale`) and open a PR to `main`.  
-2. Record a 3–5 minute video walkthrough (FAILURE-CASCADE.md + ARCHITECTURE.md) and upload to Google Drive.  
-3. Submit PR link and video link to the assignment form.
-
-
-=======
-# swiggy-scale
->>>>>>> origin/main
+Node.js, PostgreSQL, Redis, AWS EC2, AWS ALB, CloudFront, SQS, ElastiCache, RDS, and PgBouncer.
